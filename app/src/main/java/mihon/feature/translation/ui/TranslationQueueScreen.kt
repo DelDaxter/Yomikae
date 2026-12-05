@@ -42,11 +42,11 @@ import mihon.app.di.appGraph
 import mihon.feature.translation.ChapterTranslationJob
 import mihon.feature.translation.TranslationQueue
 import mihon.icons.materialsymbols.MaterialSymbols
-import mihon.icons.materialsymbols.rounded.Cancel
-import mihon.icons.materialsymbols.rounded.Done
+import mihon.icons.materialsymbols.rounded.Check
 import mihon.icons.materialsymbols.rounded.Schedule
 import mihon.icons.materialsymbols.rounded.Sync
 import mihon.icons.materialsymbols.rounded.Translate
+import mihon.icons.materialsymbols.roundedfilled.Cancel
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.SectionCard
 import tachiyomi.presentation.core.components.material.Scaffold
@@ -188,10 +188,10 @@ private fun QueueRow(
             MaterialSymbols.Rounded.Schedule to
                 MaterialTheme.colorScheme.onSurfaceVariant
         TranslationQueue.Status.RUNNING -> MaterialSymbols.Rounded.Sync to MaterialTheme.colorScheme.primary
-        TranslationQueue.Status.DONE -> MaterialSymbols.Rounded.Done to MaterialTheme.colorScheme.primary
-        TranslationQueue.Status.ERROR -> MaterialSymbols.Rounded.Cancel to MaterialTheme.colorScheme.error
+        TranslationQueue.Status.DONE -> MaterialSymbols.Rounded.Check to MaterialTheme.colorScheme.primary
+        TranslationQueue.Status.ERROR -> MaterialSymbols.RoundedFilled.Cancel to MaterialTheme.colorScheme.error
         TranslationQueue.Status.CANCELLED ->
-            MaterialSymbols.Rounded.Cancel to
+            MaterialSymbols.RoundedFilled.Cancel to
                 MaterialTheme.colorScheme.onSurfaceVariant
     }
     val statusText = when (item.status) {

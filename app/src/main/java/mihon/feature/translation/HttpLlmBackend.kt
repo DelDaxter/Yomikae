@@ -1,5 +1,7 @@
 package mihon.feature.translation
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -11,7 +13,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import tachiyomi.core.common.util.lang.withIOContext
 import java.util.concurrent.TimeUnit
 
 /**
@@ -61,7 +62,9 @@ class HttpLlmBackend(
     /** Rough token count (Korean and English both run at about three characters per token). */
     override fun conversationTokens(): Int = history.sumOf { it.second.length } / 3
 
-    private suspend fun request(messages: List<Pair<String, String>>, maxOutputTokens: Int): String = withIOContext {
+    private suspend fun request(messages: List<Pair<String, String>>, maxOutputTokens: Int): String = withContext(
+        Dispatchers.IO,
+    ) {
         val body = buildJsonObject {
             put("model", model.ifBlank { "default" })
             put(

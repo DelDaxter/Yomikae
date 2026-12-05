@@ -9,8 +9,9 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
-import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import java.io.File
 import java.nio.FloatBuffer
@@ -41,7 +42,7 @@ class PaddleOcr(
     override suspend fun prepare() {
         val specs = specsFor(language)
         downloader.ensure(GROUP, specs)
-        withIOContext {
+        withContext(Dispatchers.IO) {
             val dir = downloader.dir(GROUP)
             val e = OrtEnvironment.getEnvironment().also { env = it }
             val options = OrtSession.SessionOptions().apply {
@@ -56,7 +57,7 @@ class PaddleOcr(
         }
     }
 
-    override suspend fun recognize(bitmap: Bitmap): List<OcrBlock> = withIOContext {
+    override suspend fun recognize(bitmap: Bitmap): List<OcrBlock> = withContext(Dispatchers.IO) {
         val quads = detect(bitmap)
         quads.mapNotNull { quad ->
             val text = recognizeQuad(bitmap, quad) ?: return@mapNotNull null

@@ -11,7 +11,9 @@ import androidx.compose.ui.platform.LocalContext
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.more.settings.Preference
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mihon.app.di.appGraph
 import mihon.feature.translation.LocalLlmBackend
 import mihon.feature.translation.TextTranslator
@@ -19,7 +21,6 @@ import mihon.feature.translation.TranslationPreferences
 import mihon.feature.translation.memory.GlobalGlossaryScreen
 import mihon.feature.translation.ocr.ModelDownloader
 import mihon.feature.translation.ocr.OcrEngine
-import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
@@ -102,7 +103,7 @@ object SettingsTranslationScreen : SearchableSettings {
                     Preference.PreferenceItem.EditTextPreference(
                         preference = preferences.llmBackground,
                         title = stringResource(MR.strings.pref_translation_llm_background),
-                        enabled = engine != TextTranslator.ENGINE_MLKIT,
+                        visible = engine != TextTranslator.ENGINE_MLKIT,
                     ),
                     Preference.PreferenceItem.TextPreference(
                         title = stringResource(MR.strings.pref_translation_global_glossary),
@@ -119,7 +120,7 @@ object SettingsTranslationScreen : SearchableSettings {
             getLocalModelGroup(preferences),
             Preference.PreferenceGroup(
                 title = stringResource(MR.strings.pref_translation_group_server),
-                enabled = engine == TextTranslator.ENGINE_LLM,
+                visible = engine == TextTranslator.ENGINE_LLM,
                 preferenceItems = listOf(
                     Preference.PreferenceItem.EditTextPreference(
                         preference = preferences.llmServerUrl,
@@ -167,7 +168,7 @@ object SettingsTranslationScreen : SearchableSettings {
                         LocalLlmBackend.VARIANT_INT4 to stringResource(MR.strings.translation_model_int4),
                     ),
                     title = stringResource(MR.strings.pref_translation_local_model),
-                    enabled = !busy,
+                    onValueChanged = { !busy },
                 ),
                 // Always visible (Mihon hides disabled items): the row shows the model's state.
                 Preference.PreferenceItem.TextPreference(
@@ -179,7 +180,7 @@ object SettingsTranslationScreen : SearchableSettings {
                         error = null
                         scope.launch {
                             try {
-                                withIOContext {
+                                withContext(Dispatchers.IO) {
                                     downloader.ensure(LocalLlmBackend.GROUP, specs) { _, done, total ->
                                         status = ModelStatus(false, done, total)
                                     }
@@ -205,7 +206,7 @@ object SettingsTranslationScreen : SearchableSettings {
                 ),
                 Preference.PreferenceItem.TextPreference(
                     title = stringResource(MR.strings.translation_model_delete),
-                    enabled = !busy && status.percent > 0,
+                    visible = status.percent > 0,
                     onClick = {
                         // Not while a job may be using it: the engine keeps the file mapped.
                         downloader.delete(LocalLlmBackend.GROUP, specs)

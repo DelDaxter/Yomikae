@@ -35,14 +35,15 @@ import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.more.settings.widget.TextPreferenceWidget
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.util.system.toast
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mihon.app.di.appGraph
 import mihon.feature.translation.ChapterTranslationJob
 import mihon.feature.translation.TranslationStore
 import mihon.icons.materialsymbols.MaterialSymbols
 import mihon.icons.materialsymbols.rounded.Translate
 import tachiyomi.core.common.i18n.stringResource
-import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
@@ -74,10 +75,14 @@ class SeriesMemoryScreen(private val mangaId: Long) : Screen() {
         var busy by remember { mutableStateOf(false) }
 
         LaunchedEffect(memory.referenceMangaId) {
-            referenceTitle = memory.referenceMangaId?.let { withIOContext { graph.getManga.await(it)?.title } }
+            referenceTitle =
+                memory.referenceMangaId?.let { withContext(Dispatchers.IO) { graph.getManga.await(it)?.title } }
         }
         LaunchedEffect(Unit) {
-            favorites = withIOContext { graph.getFavorites.await().filter { it.id != mangaId }.sortedBy { it.title } }
+            favorites =
+                withContext(Dispatchers.IO) {
+                    graph.getFavorites.await().filter { it.id != mangaId }.sortedBy { it.title }
+                }
         }
 
         fun reload() {
@@ -110,7 +115,9 @@ class SeriesMemoryScreen(private val mangaId: Long) : Screen() {
                                 busy = true
                                 scope.launch {
                                     val queued =
-                                        withIOContext { extractReference(context, graph, memory.referenceMangaId!!) }
+                                        withContext(Dispatchers.IO) {
+                                            extractReference(context, graph, memory.referenceMangaId!!)
+                                        }
                                     busy = false
                                     context.toast(
                                         if (queued >
@@ -131,7 +138,7 @@ class SeriesMemoryScreen(private val mangaId: Long) : Screen() {
                                 busy = true
                                 scope.launch {
                                     val prefs = graph.translationPreferences
-                                    val report = withIOContext {
+                                    val report = withContext(Dispatchers.IO) {
                                         graph.seriesMemoryBuilder.rebuild(
                                             mangaId,
                                             prefs.sourceLanguage.get(),
@@ -208,7 +215,7 @@ class SeriesMemoryScreen(private val mangaId: Long) : Screen() {
                                         val prefs = graph.translationPreferences
                                         // Force a fresh search even when an offset is already set.
                                         memoryStore.update(mangaId) { it.copy(referenceOffset = 0.0) }
-                                        val detected = withIOContext {
+                                        val detected = withContext(Dispatchers.IO) {
                                             graph.seriesMemoryBuilder.detectOffset(
                                                 mangaId,
                                                 prefs.sourceLanguage.get(),

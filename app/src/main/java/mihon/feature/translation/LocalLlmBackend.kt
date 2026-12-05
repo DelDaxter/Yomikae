@@ -12,10 +12,11 @@ import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.RepetitionPenaltyConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import eu.kanade.tachiyomi.util.system.connectivityManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.feature.translation.ocr.ModelDownloader
 import tachiyomi.core.common.i18n.stringResource
-import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
 
@@ -56,7 +57,7 @@ class LocalLlmBackend(
         }
         downloader.ensure(GROUP, listOf(model), onDownloadProgress)
         val path = downloader.file(GROUP, model).path
-        withIOContext {
+        withContext(Dispatchers.IO) {
             engine = openEngine(path)
         }
     }
@@ -105,7 +106,7 @@ class LocalLlmBackend(
     )
 
     /** A conversation of its own: nothing remembered, nothing to disturb the session one. */
-    override suspend fun complete(prompt: String, maxOutputTokens: Int): String = withIOContext {
+    override suspend fun complete(prompt: String, maxOutputTokens: Int): String = withContext(Dispatchers.IO) {
         val engine = engine ?: error("Local LLM not prepared")
         engine.createConversation(conversationConfig()).use { conversation ->
             val started = System.nanoTime()
@@ -115,7 +116,9 @@ class LocalLlmBackend(
         }
     }
 
-    override suspend fun chat(turn: String, reset: Boolean, maxOutputTokens: Int): String = withIOContext {
+    override suspend fun chat(turn: String, reset: Boolean, maxOutputTokens: Int): String = withContext(
+        Dispatchers.IO,
+    ) {
         val engine = engine ?: error("Local LLM not prepared")
         val current = conversation?.takeIf { !reset && it.isAlive } ?: run {
             runCatching { conversation?.close() }
