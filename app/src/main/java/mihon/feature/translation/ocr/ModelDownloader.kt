@@ -1,10 +1,11 @@
 package mihon.feature.translation.ocr
 
 import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import java.io.File
 import java.io.RandomAccessFile
@@ -54,7 +55,7 @@ class ModelDownloader(private val context: Context) {
     }
 
     /** Downloads what is missing; a corrupt file is deleted and the error propagated. */
-    suspend fun ensure(group: String, specs: List<Spec>, progress: Progress? = null) = withIOContext {
+    suspend fun ensure(group: String, specs: List<Spec>, progress: Progress? = null) = withContext(Dispatchers.IO) {
         for (spec in specs) {
             val target = file(group, spec)
             if (target.exists() && target.length() == spec.sizeBytes) continue

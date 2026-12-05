@@ -6,7 +6,10 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.util.fastAny
+import androidx.compose.ui.util.fastFilter
+import androidx.compose.ui.util.fastMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.zacsweers.metro.AppScope
@@ -47,22 +50,32 @@ import eu.kanade.tachiyomi.util.chapter.getNextUnread
 import eu.kanade.tachiyomi.util.removeCovers
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
+import mihon.core.metro.AppCoroutineScope
 import mihon.domain.chapter.interactor.FilterChaptersForDownload
 import mihon.domain.source.interactor.UpdateMangaFromRemote
 import mihon.feature.merge.MangaGroupStore
@@ -78,9 +91,8 @@ import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
 import tachiyomi.core.common.preference.mapAsCheckboxState
-import tachiyomi.core.common.util.lang.launchIO
-import tachiyomi.core.common.util.lang.launchNonCancellable
-import tachiyomi.core.common.util.lang.withUIContext
+import tachiyomi.core.common.util.lang.SubscriberGate
+import tachiyomi.core.common.util.lang.pausedWhileUnsubscribed
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.category.interactor.GetCategories
 import tachiyomi.domain.category.interactor.SetMangaCategories
@@ -92,6 +104,7 @@ import tachiyomi.domain.chapter.model.ChapterUpdate
 import tachiyomi.domain.chapter.model.NoChaptersException
 import tachiyomi.domain.chapter.service.calculateChapterGap
 import tachiyomi.domain.chapter.service.getChapterSort
+import tachiyomi.domain.chapter.service.missingChaptersCount
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.manga.interactor.GetDuplicateLibraryManga
 import tachiyomi.domain.manga.interactor.GetFavorites
@@ -100,17 +113,18 @@ import tachiyomi.domain.manga.interactor.SetMangaChapterFlags
 import tachiyomi.domain.manga.model.Manga
 import tachiyomi.domain.manga.model.MangaWithChapterCount
 import tachiyomi.domain.manga.model.applyFilter
-import tachiyomi.domain.manga.repository.MangaRepository
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.domain.track.interactor.GetTracks
 import tachiyomi.i18n.MR
 import tachiyomi.source.local.isLocal
 import kotlin.math.floor
+import kotlin.time.Duration.Companion.seconds
 
 @AssistedInject
 class MangaViewModel(
     @Assisted private val mangaId: Long,
     @Assisted private val isFromSource: Boolean,
+    @AppCoroutineScope private val appScope: CoroutineScope,
     private val context: Context,
     private val libraryPreferences: LibraryPreferences,
     trackPreferences: TrackPreferences,
@@ -133,7 +147,6 @@ class MangaViewModel(
     private val getTracks: GetTracks,
     private val addTracks: AddTracks,
     private val setMangaCategories: SetMangaCategories,
-    private val mangaRepository: MangaRepository,
     private val filterChaptersForDownload: FilterChaptersForDownload,
     private val updateMangaFromRemote: UpdateMangaFromRemote,
     private val sourceManager: SourceManager,
@@ -147,8 +160,7 @@ class MangaViewModel(
     private val seriesMemoryStore: SeriesMemoryStore,
 ) : ViewModel() {
 
-    val state: StateFlow<MangaViewModel.State>
-        field = MutableStateFlow<MangaViewModel.State>(State.Loading)
+    private val subscriberGate = SubscriberGate()
 
     @AssistedFactory
     @ManualViewModelAssistedFactoryKey
@@ -187,189 +199,240 @@ class MangaViewModel(
         LibraryPreferences.MANGA_OUTSIDE_RELEASE_PERIOD in libraryPreferences.autoUpdateMangaRestrictions.get()
 
     private val selectedPositions: Array<Int> = arrayOf(-1, -1) // first and last selected index in list
-    private val selectedChapterIds: HashSet<Long> = HashSet()
+    private val selectedChapterIds = MutableStateFlow(emptySet<Long>())
 
-    /**
-     * Helper function to update the UI state only if it's currently in success state
-     */
-    private inline fun updateSuccessState(func: (State.Success) -> State.Success) {
-        state.update {
-            when (it) {
-                State.Loading -> it
-                is State.Success -> func(it)
-            }
+    private val dialog = MutableStateFlow<Dialog?>(null)
+
+    private val isRefreshingData = MutableStateFlow(false)
+
+    private val downloadStates = MutableStateFlow(emptyMap<Long, Download.State>())
+
+    // Progress ticks often, so only the download indicators that read it recompose instead of every tick rebuilding
+    // the chapter list
+    private val downloadProgress = mutableStateMapOf<Long, Int>()
+
+    // A finished chapter leaves the queue, and its last status change can be lost with it, so its state is left to
+    // the queried item once it's no longer queued
+    private val queuedDownloadStates = combine(downloadStates, downloadManager.queueState) { states, queue ->
+        val queuedChapterIds = queue.mapTo(HashSet()) { it.chapter.id }
+        states.filterKeys { it in queuedChapterIds }
+    }
+
+    private val hideMissingChapters = libraryPreferences.hideMissingChapters.get()
+
+    private var hasPromptedToAddBefore = false
+
+    private val defaultChapterFlagsJob = viewModelScope.launch {
+        val manga = getMangaAndChapters.awaitManga(mangaId)
+        if (!manga.favorite) {
+            setMangaDefaultChapterFlags.await(manga)
         }
     }
 
-    init {
-        viewModelScope.launchIO {
-            // Yomikae: a unified entry also watches the chapters of its member entries.
-            val memberChapters = groupStore.groups
-                .map { groups -> groups.firstOrNull { it.primaryMangaId == mangaId }?.memberIds.orEmpty() }
-                .distinctUntilChanged()
-                .flatMapLatest { ids ->
-                    if (ids.isEmpty()) {
-                        flowOf(emptyList())
-                    } else {
-                        combine(
-                            ids.map { id ->
-                                getMangaAndChapters.subscribe(id, applyScanlatorFilter = true)
-                            },
-                        ) { it.toList() }
-                    }
-                }
+    /** Yomikae: bumped when translated pages are deleted, so the rows refresh their status. */
+    private val translationRefresh = MutableStateFlow(0)
+
+    /** Yomikae: a unified entry also watches the chapters of its member entries. */
+    private val memberChapters = groupStore.groups
+        .map { groups -> groups.firstOrNull { it.primaryMangaId == mangaId }?.memberIds.orEmpty() }
+        .distinctUntilChanged()
+        .flatMapLatest { ids ->
+            if (ids.isEmpty()) {
+                flowOf(emptyList())
+            } else {
+                combine(
+                    ids.map { id ->
+                        getMangaAndChapters.subscribe(id, applyScanlatorFilter = true)
+                    },
+                ) { it.toList() }
+            }
+        }
+
+    private val mangaAndChapters = combine(
+        flow {
+            // So an entry outside the library isn't shown with its old chapter settings first
+            defaultChapterFlagsJob.join()
+            emitAll(getMangaAndChapters.subscribe(mangaId, applyScanlatorFilter = true))
+        }
+            .distinctUntilChanged(),
+        downloadCache.changes.pausedWhileUnsubscribed(),
+        downloadManager.queueState.pausedWhileUnsubscribed(),
+        combine(translationQueue.items, translationRefresh, translationPreferences.readingLanguageOverrides.changes()) {
+                _,
+                _,
+                _,
+            ->
+        },
+        memberChapters,
+    ) { (manga, chapters), _, _, _, members ->
+        val unified = unifiedView(manga, chapters, members)
+        val readingLanguage = translationPreferences.readingLanguage(manga.id)
+        MangaAndChapters(
+            manga = manga,
+            source = sourceManager.getOrStub(manga.source),
+            chapters = unified.chapters,
+            unified = unified,
+            readingLanguage = readingLanguage,
+            readingLanguageCustom = readingLanguage != translationPreferences.targetLanguage.get(),
+        )
+    }
+
+    private val scanlators = combine(
+        getAvailableScanlators.subscribe(mangaId).distinctUntilChanged(),
+        getExcludedScanlators.subscribe(mangaId).distinctUntilChanged(),
+        ::Pair,
+    )
+
+    private val trackers = flow { emit(sourceManager.getOrStub(getMangaAndChapters.awaitManga(mangaId).source)) }
+        .flatMapLatest { source ->
             combine(
-                getMangaAndChapters.subscribe(mangaId, applyScanlatorFilter = true).distinctUntilChanged(),
-                downloadCache.changes,
-                downloadManager.queueState,
-                translationQueue.items,
-                memberChapters,
-                translationPreferences.readingLanguageOverrides.changes(),
-            ) { values ->
-                @Suppress("UNCHECKED_CAST")
-                (values[0] as Pair<Manga, List<Chapter>>) to (values[4] as List<Pair<Manga, List<Chapter>>>)
+                getTracks.subscribe(mangaId).catch { logcat(LogPriority.ERROR, it) },
+                trackerManager.loggedInTrackersFlow(),
+            ) { mangaTracks, loggedInTrackers ->
+                // Show only if the service supports this manga's source
+                val supportedTrackers = loggedInTrackers.filter { (it as? EnhancedTracker)?.accept(source) ?: true }
+                val supportedTrackerIds = supportedTrackers.map { it.id }.toHashSet()
+                val supportedTrackerTracks = mangaTracks.filter { it.trackerId in supportedTrackerIds }
+                supportedTrackerTracks.size to supportedTrackers.isNotEmpty()
             }
-                .collectLatest { (mangaAndChapters, members) ->
-                    // On a cold start this can emit before the initial Success state exists,
-                    // and the merged list of a unified entry would be lost until the next
-                    // change: wait for the screen to be ready before applying.
-                    state.filterIsInstance<State.Success>().first()
-                    val (manga, chapters) = mangaAndChapters
-                    val items = mergedChapterItems(manga, chapters, members)
-                    val displayTitle = groupDisplayTitle
-                    val alternativeTitle = groupAlternativeTitle
-                    val displayDescription = groupDisplayDescription
-                    val alternativeDescription = groupAlternativeDescription
-                    val displayGenre = groupDisplayGenre
-                    val readingLanguage = translationPreferences.readingLanguage(manga.id)
-                    val readingLanguageCustom = readingLanguage != translationPreferences.targetLanguage.get()
-                    updateSuccessState {
-                        it.copy(
-                            manga = manga,
-                            chapters = items,
-                            displayTitle = displayTitle,
-                            alternativeTitle = alternativeTitle,
-                            displayDescription = displayDescription,
-                            alternativeDescription = alternativeDescription,
-                            displayGenre = displayGenre,
-                            readingLanguage = readingLanguage,
-                            readingLanguageCustom = readingLanguageCustom,
-                        )
-                    }
-                }
         }
+        .distinctUntilChanged()
+        .onStart { emit(0 to false) }
 
-        viewModelScope.launchIO {
-            getExcludedScanlators.subscribe(mangaId)
-                .distinctUntilChanged()
-                .collectLatest { excludedScanlators ->
-                    updateSuccessState {
-                        it.copy(excludedScanlators = excludedScanlators)
-                    }
-                }
-        }
-
-        viewModelScope.launchIO {
-            getAvailableScanlators.subscribe(mangaId)
-                .distinctUntilChanged()
-                .collectLatest { availableScanlators ->
-                    updateSuccessState {
-                        it.copy(availableScanlators = availableScanlators)
-                    }
-                }
-        }
-
-        observeDownloads()
-
-        viewModelScope.launchIO {
-            val manga = getMangaAndChapters.awaitManga(mangaId)
-            val chapters = getMangaAndChapters.awaitChapters(mangaId, applyScanlatorFilter = true)
-                .toChapterListItems(manga)
-
-            if (!manga.favorite) {
-                setMangaDefaultChapterFlags.await(manga)
-            }
-
-            val needRefreshInfo = !manga.initialized
-            val needRefreshChapter = chapters.isEmpty()
-
-            // Show what we have earlier
-            state.update {
-                State.Success(
-                    manga = manga,
-                    source = sourceManager.getOrStub(manga.source),
-                    isFromSource = isFromSource,
-                    chapters = chapters,
-                    availableScanlators = getAvailableScanlators.await(mangaId),
-                    excludedScanlators = getExcludedScanlators.await(mangaId),
-                    isRefreshingData = needRefreshInfo || needRefreshChapter,
-                    dialog = null,
-                    hideMissingChapters = libraryPreferences.hideMissingChapters.get(),
+    val state: StateFlow<State> = combine(
+        mangaAndChapters,
+        scanlators,
+        trackers,
+        combine(selectedChapterIds, queuedDownloadStates.pausedWhileUnsubscribed(), ::Pair),
+        combine(dialog, isRefreshingData, ::Pair),
+    ) {
+            mangaAndChapters,
+            (availableScanlators, excludedScanlators),
+            (trackingCount, hasLoggedInTrackers),
+            (selectedIds, downloads),
+            (dialog, isRefreshingData),
+        ->
+        State.Success(
+            manga = mangaAndChapters.manga,
+            source = mangaAndChapters.source,
+            isFromSource = isFromSource,
+            chapters = mangaAndChapters.chapters.map { item ->
+                val downloadState = downloads[item.id]
+                val selected = item.id in selectedIds
+                if (downloadState == null && !selected) return@map item
+                item.copy(
+                    downloadState = downloadState ?: item.downloadState,
+                    selected = selected,
                 )
-            }
+            },
+            availableScanlators = availableScanlators,
+            excludedScanlators = excludedScanlators,
+            trackingCount = trackingCount,
+            hasLoggedInTrackers = hasLoggedInTrackers,
+            isRefreshingData = isRefreshingData,
+            dialog = dialog,
+            hideMissingChapters = hideMissingChapters,
+            displayTitle = mangaAndChapters.unified.displayTitle,
+            alternativeTitle = mangaAndChapters.unified.alternativeTitle,
+            displayDescription = mangaAndChapters.unified.displayDescription,
+            alternativeDescription = mangaAndChapters.unified.alternativeDescription,
+            displayGenre = mangaAndChapters.unified.displayGenre,
+            readingLanguage = mangaAndChapters.readingLanguage,
+            readingLanguageCustom = mangaAndChapters.readingLanguageCustom,
+        )
+    }
+        // Composition would otherwise build these on first read, on the main thread, for every new state
+        .onEach {
+            it.processedChapters
+            it.chapterListItems
+            it.isAnySelected
+            it.selectedChapters
+            it.hasUnreadChapters
+            it.hasReadChapters
+            it.missingChapterCount
+        }
+        .flowOn(Dispatchers.IO)
+        .stateIn(viewModelScope + subscriberGate, subscriberGate.whileSubscribed(5.seconds), State.Loading)
 
-            // Start observe tracking since it only needs mangaId
-            observeTrackers()
+    init {
+        viewModelScope.launch(Dispatchers.Default) {
+            downloadManager.statusFlow()
+                .filter { it.manga.id == mangaId }
+                .catch { logcat(LogPriority.ERROR, it) }
+                .collect(::updateDownloadState)
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            downloadManager.progressFlow()
+                .filter { it.manga.id == mangaId }
+                .catch { logcat(LogPriority.ERROR, it) }
+                .collect { downloadProgress[it.chapter.id] = it.progress }
+        }
+
+        viewModelScope.launch {
+            // The state loads the entry and its chapters anyway, so they aren't queried separately
+            val loadedState = state.filterIsInstance<State.Success>().first()
+            val manga = loadedState.manga
+            val needRefreshInfo = !manga.initialized
+            val needRefreshChapter = loadedState.chapters.isEmpty()
 
             // Fetch info-chapters when needed
-            if ((needRefreshInfo || needRefreshChapter) && viewModelScope.isActive) {
+            if (needRefreshInfo || needRefreshChapter) {
+                isRefreshingData.value = true
                 fetchAllFromSource(
+                    manga = manga,
                     manualFetch = false,
                     fetchDetails = needRefreshInfo,
                     fetchChapters = needRefreshChapter,
                 )
+                isRefreshingData.value = false
             }
-
-            // Initial loading finished
-            updateSuccessState { it.copy(isRefreshingData = false) }
         }
     }
 
     fun fetchAllFromSource(manualFetch: Boolean = true) {
         viewModelScope.launch {
-            updateSuccessState { it.copy(isRefreshingData = true) }
+            isRefreshingData.value = true
             fetchAllFromSource(
+                manga = getMangaAndChapters.awaitManga(mangaId),
                 manualFetch = manualFetch,
                 fetchDetails = true,
                 fetchChapters = true,
             )
-            updateSuccessState { it.copy(isRefreshingData = false) }
+            isRefreshingData.value = false
         }
     }
 
     private suspend fun fetchAllFromSource(
+        manga: Manga,
         manualFetch: Boolean,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ) {
-        val state = successState ?: return
         try {
-            withUIContext {
-                val update = updateMangaFromRemote(
-                    source = state.source,
-                    manga = state.manga,
-                    fetchDetails = fetchDetails,
-                    fetchChapters = fetchChapters,
-                    manualFetch = manualFetch,
-                )
-                    .getOrThrow()
+            val update = updateMangaFromRemote(
+                source = sourceManager.getOrStub(manga.source),
+                manga = manga,
+                fetchDetails = fetchDetails,
+                fetchChapters = fetchChapters,
+                manualFetch = manualFetch,
+            )
+                .getOrThrow()
 
-                if (manualFetch) {
-                    downloadNewChapters(update.newChapters)
-                }
+            if (manualFetch) {
+                downloadNewChapters(update.newChapters)
+            }
 
-                // Yomikae: the member entries of a unified entry are refreshed too.
-                groupMangas.values.filter { it.id != state.manga.id }.forEach { member ->
-                    runCatching {
-                        updateMangaFromRemote(
-                            source = sourceManager.getOrStub(member.source),
-                            manga = member,
-                            fetchDetails = false,
-                            fetchChapters = fetchChapters,
-                            manualFetch = manualFetch,
-                        ).getOrThrow()
-                    }.onFailure { logcat(LogPriority.WARN, it) { "Refresh of ${member.title} failed" } }
-                }
+            // Yomikae: the member entries of a unified entry are refreshed too.
+            groupMangas.values.filter { it.id != manga.id }.forEach { member ->
+                runCatching {
+                    updateMangaFromRemote(
+                        source = sourceManager.getOrStub(member.source),
+                        manga = member,
+                        fetchDetails = false,
+                        fetchChapters = fetchChapters,
+                        manualFetch = manualFetch,
+                    ).getOrThrow()
+                }.onFailure { logcat(LogPriority.WARN, it) { "Refresh of ${member.title} failed" } }
             }
         } catch (_: CancellationException) {
             // ignore
@@ -415,7 +478,7 @@ class MangaViewModel(
         checkDuplicate: Boolean = true,
     ) {
         val state = successState ?: return
-        viewModelScope.launchIO {
+        viewModelScope.launch(Dispatchers.IO) {
             val manga = state.manga
 
             if (isFavorited) {
@@ -423,11 +486,8 @@ class MangaViewModel(
                 if (updateManga.awaitUpdateFavorite(manga.id, false)) {
                     // Yomikae: an entry out of the library leaves its unified entry.
                     groupStore.forget(manga.id)
-                    // Remove covers and update last modified in db
-                    if (manga.removeCovers(coverCache) != manga) {
-                        updateManga.awaitUpdateCoverLastModified(manga.id)
-                    }
-                    withUIContext { onRemoved() }
+                    manga.removeCovers(coverCache)
+                    onRemoved()
                 }
             } else {
                 // Add to library
@@ -436,8 +496,8 @@ class MangaViewModel(
                     val duplicates = getDuplicateLibraryManga(manga)
 
                     if (duplicates.isNotEmpty()) {
-                        updateSuccessState { it.copy(dialog = Dialog.DuplicateManga(manga, duplicates)) }
-                        return@launchIO
+                        dialog.value = Dialog.DuplicateManga(manga, duplicates)
+                        return@launch
                     }
                 }
 
@@ -449,14 +509,14 @@ class MangaViewModel(
                     // Default category set
                     defaultCategory != null -> {
                         val result = updateManga.awaitUpdateFavorite(manga.id, true)
-                        if (!result) return@launchIO
+                        if (!result) return@launch
                         moveMangaToCategory(defaultCategory)
                     }
 
                     // Automatic 'Default' or no categories
                     defaultCategoryId == 0L || categories.isEmpty() -> {
                         val result = updateManga.awaitUpdateFavorite(manga.id, true)
-                        if (!result) return@launchIO
+                        if (!result) return@launch
                         moveMangaToCategory(null)
                     }
 
@@ -465,9 +525,13 @@ class MangaViewModel(
                 }
 
                 // Finally match with enhanced tracking when available
-                addTracks.bindEnhancedTrackers(manga, state.source)
+                appScope.launch { addTracks.bindEnhancedTrackers(manga, state.source) }
             }
         }
+    }
+
+    fun showRemoveFromLibraryDialog() {
+        if (successState?.manga?.favorite == true) dialog.value = Dialog.RemoveFromLibrary
     }
 
     fun showChangeCategoryDialog() {
@@ -475,21 +539,17 @@ class MangaViewModel(
         viewModelScope.launch {
             val categories = getCategories()
             val selection = getMangaCategoryIds(manga)
-            updateSuccessState { successState ->
-                successState.copy(
-                    dialog = Dialog.ChangeCategory(
-                        manga = manga,
-                        initialSelection = categories.mapAsCheckboxState { it.id in selection },
-                    ),
-                )
-            }
+            dialog.value = Dialog.ChangeCategory(
+                manga = manga,
+                initialSelection = categories.mapAsCheckboxState { it.id in selection },
+            )
         }
     }
 
     // Yomikae: per-series "translate new downloads"
     fun showAutoTranslateDialog() {
         val manga = successState?.manga ?: return
-        updateSuccessState { it.copy(dialog = Dialog.AutoTranslate(manga)) }
+        dialog.value = Dialog.AutoTranslate(manga)
     }
 
     /** True when this entry is hidden behind another entry's unified entry. */
@@ -502,9 +562,8 @@ class MangaViewModel(
         context.toast(MR.strings.merge_left_group)
     }
 
-    fun autoTranslateMode(mangaId: Long): TranslationPreferences.AutoMode = translationPreferences.autoTranslateMode(
-        mangaId,
-    )
+    fun autoTranslateMode(mangaId: Long): TranslationPreferences.AutoMode =
+        translationPreferences.autoTranslateMode(mangaId)
 
     fun autoTranslateGlobal(): Boolean = translationPreferences.autoTranslateDownloads.get()
 
@@ -514,12 +573,10 @@ class MangaViewModel(
 
     /**
      * Yomikae: only the languages actually available are offered: those of the editions in the
-     * entry, plus the translation language when a raw can be translated on the phone.
+     * entry, plus the translation languages when a raw can be translated on the phone.
      */
     fun showReadingLanguageDialog() {
         val manga = successState?.manga ?: return
-        // A raw can be translated: into the global language, or into any language the engine
-        // supports when the series follows its own reading language.
         val hasRaw = translationPreferences.sourceLanguage.get() in entryLanguages
         val translatable = when {
             !hasRaw -> emptyList()
@@ -527,9 +584,7 @@ class MangaViewModel(
             else -> listOf(translationPreferences.targetLanguage.get())
         }
         val options = (translatable + entryLanguages).distinct()
-        updateSuccessState {
-            it.copy(dialog = Dialog.ReadingLanguage(manga, translationPreferences.readingLanguage(manga.id), options))
-        }
+        dialog.value = Dialog.ReadingLanguage(manga, translationPreferences.readingLanguage(manga.id), options)
     }
 
     fun setReadingLanguage(mangaId: Long, language: String) {
@@ -538,22 +593,15 @@ class MangaViewModel(
 
     fun showSetFetchIntervalDialog() {
         val manga = successState?.manga ?: return
-        updateSuccessState {
-            it.copy(dialog = Dialog.SetFetchInterval(manga))
-        }
+        dialog.value = Dialog.SetFetchInterval(manga)
     }
 
     fun setFetchInterval(manga: Manga, interval: Int) {
-        viewModelScope.launchIO {
-            if (
-                updateManga.awaitUpdateFetchInterval(
-                    // Custom intervals are negative
-                    manga.copy(fetchInterval = -interval),
-                )
-            ) {
-                val updatedManga = mangaRepository.getMangaById(manga.id)
-                updateSuccessState { it.copy(manga = updatedManga) }
-            }
+        viewModelScope.launch {
+            updateManga.awaitUpdateFetchInterval(
+                // Custom intervals are negative
+                manga.copy(fetchInterval = -interval),
+            )
         }
     }
 
@@ -570,7 +618,7 @@ class MangaViewModel(
      */
     private fun deleteDownloads() {
         val state = successState ?: return
-        downloadManager.deleteManga(state.manga, state.source)
+        appScope.launch { downloadManager.deleteManga(state.manga, state.source) }
     }
 
     /**
@@ -597,7 +645,7 @@ class MangaViewModel(
         moveMangaToCategory(categories)
         if (manga.favorite) return
 
-        viewModelScope.launchIO {
+        viewModelScope.launch {
             updateManga.awaitUpdateFavorite(manga.id, true)
         }
     }
@@ -613,7 +661,7 @@ class MangaViewModel(
     }
 
     private fun moveMangaToCategory(categoryIds: List<Long>) {
-        viewModelScope.launchIO {
+        viewModelScope.launch {
             setMangaCategories.await(mangaId, categoryIds)
         }
     }
@@ -631,90 +679,65 @@ class MangaViewModel(
 
     // Chapters list - start
 
-    private fun observeDownloads() {
-        viewModelScope.launchIO {
-            downloadManager.statusFlow()
-                .filter { it.manga.id == successState?.manga?.id }
-                .catch { error -> logcat(LogPriority.ERROR, error) }
-                .collect {
-                    withUIContext {
-                        updateDownloadState(it)
-                    }
-                }
+    private fun updateDownloadState(download: Download) {
+        val chapterId = download.chapter.id
+        downloadStates.update {
+            // Terminal states are derived by the queried item itself, so drop the override instead
+            // of letting it outlive reality, e.g. showing a since deleted chapter as downloaded.
+            if (download.status == Download.State.NOT_DOWNLOADED || download.status == Download.State.DOWNLOADED) {
+                it - chapterId
+            } else {
+                it + (chapterId to download.status)
+            }
         }
-
-        viewModelScope.launchIO {
-            downloadManager.progressFlow()
-                .filter { it.manga.id == successState?.manga?.id }
-                .catch { error -> logcat(LogPriority.ERROR, error) }
-                .collect {
-                    withUIContext {
-                        updateDownloadState(it)
-                    }
-                }
+        if (download.status == Download.State.DOWNLOADING) {
+            downloadProgress[chapterId] = download.progress
+        } else {
+            downloadProgress.remove(chapterId)
         }
     }
 
-    private fun updateDownloadState(download: Download) {
-        updateSuccessState { successState ->
-            val modifiedIndex = successState.chapters.indexOfFirst { it.id == download.chapter.id }
-            if (modifiedIndex < 0) return@updateSuccessState successState
-
-            val newChapters = successState.chapters.toMutableList().apply {
-                val item = removeAt(modifiedIndex)
-                    .copy(downloadState = download.status, downloadProgress = download.progress)
-                add(modifiedIndex, item)
-            }
-            successState.copy(chapters = newChapters)
-        }
+    fun getDownloadProgress(chapterId: Long): Int {
+        return downloadProgress[chapterId] ?: 0
     }
 
     // ---- Yomikae: unified entries (several sources / languages of one work) ----
 
+    /** What the screen shows of a unified entry: merged chapters, titles and synopsis in the reading language. */
+    private data class UnifiedView(
+        val chapters: List<ChapterList.Item>,
+        /** Main title in the reading language and the original under it (Simon: translated first). */
+        val displayTitle: String? = null,
+        val alternativeTitle: String? = null,
+        val displayDescription: String? = null,
+        val alternativeDescription: String? = null,
+        val displayGenre: List<String>? = null,
+    )
+
     /** Entries of the group, by id, refreshed with every chapter update. */
+    @Volatile
     private var groupMangas: Map<Long, Manga> = emptyMap()
 
-    /**
-     * Titles of a unified entry: the main one is the edition in the reading language, the
-     * secondary one the original (Simon: "the translated title first, the original under it").
-     * Both null when there is no unified entry or no other edition.
-     */
-    private var groupDisplayTitle: String? = null
-    private var groupAlternativeTitle: String? = null
-    private var groupDisplayDescription: String? = null
-    private var groupAlternativeDescription: String? = null
-    private var groupDisplayGenre: List<String>? = null
-
     /** Languages of the editions in the entry (offered in the reading language dialog). */
+    @Volatile
     private var entryLanguages: List<String> = emptyList()
 
-    private suspend fun mergedChapterItems(
+    private suspend fun unifiedView(
         manga: Manga,
         chapters: List<Chapter>,
         members: List<Pair<Manga, List<Chapter>>>,
-    ): List<ChapterList.Item> {
+    ): UnifiedView {
+        val rawLanguage = translationPreferences.sourceLanguage.get()
         if (members.isEmpty()) {
             groupMangas = emptyMap()
-            groupDisplayTitle = null
-            groupAlternativeTitle = null
-            groupDisplayDescription = null
-            groupAlternativeDescription = null
-            groupDisplayGenre = null
             val source = sourceManager.getOrStub(manga.source)
             val hasReference = seriesMemoryStore.load(manga.id).referenceMangaId != null
-            entryLanguages = listOfNotNull(
-                MergedChapters.entryLanguage(
-                    manga.title,
-                    source.lang,
-                    hasReference,
-                    translationPreferences.sourceLanguage.get(),
-                ),
-            )
-            return chapters.toChapterListItems(manga)
+            entryLanguages =
+                listOfNotNull(MergedChapters.entryLanguage(manga.title, source.lang, hasReference, rawLanguage))
+            return UnifiedView(chapters.toChapterListItems { manga })
         }
         val mangas = (members.map { it.first } + manga).associateBy { it.id }
         groupMangas = mangas
-        val rawLanguage = translationPreferences.sourceLanguage.get()
         val order = (listOf(manga.id) + members.map { it.first.id }).withIndex().associate { it.value to it.index }
         val infos = mangas.values.associate { m ->
             val source = sourceManager.getOrStub(m.source)
@@ -739,50 +762,48 @@ class MangaViewModel(
         val otherEntry = mangas.values.firstOrNull { it.id != manga.id && infos[it.id]?.language == wantedLanguage }
         val other = otherEntry?.title?.takeIf { it.isNotBlank() && !it.equals(manga.title, ignoreCase = true) }
         val otherDescription = otherEntry?.description?.takeIf { it.isNotBlank() && it != manga.description }
-        if (primaryLanguage == target) {
-            groupDisplayTitle = null
-            groupAlternativeTitle = other
-            groupDisplayDescription = null
-            groupAlternativeDescription = otherDescription
-            groupDisplayGenre = null
-        } else {
-            groupDisplayTitle = other
-            groupAlternativeTitle = other?.let { manga.title }
-            groupDisplayDescription = otherDescription
-            groupAlternativeDescription = otherDescription?.let { manga.description }
-            groupDisplayGenre = otherEntry?.genre?.takeIf { it.isNotEmpty() }
-        }
+
+        val items = chapters.toChapterListItems { manga } +
+            members.flatMap { (member, list) -> list.toChapterListItems { member } }
+        val itemsById = items.associateBy { it.id }
         val rows = MergedChapters.merge(
             chaptersByManga = members.associate { it.first.id to it.second } + (manga.id to chapters),
             members = infos,
             targetLanguage = target,
-            sourceLanguage = translationPreferences.sourceLanguage.get(),
+            sourceLanguage = rawLanguage,
             isTranslated = { chapter -> translationStore.isChapterTranslated(chapter.id, chapter.mangaId) },
             translatedLabel = context.stringResource(MR.strings.merge_translated_label),
-            isDownloaded = { chapter ->
-                val owner = mangas[chapter.mangaId]
-                owner != null && !owner.isLocal() &&
-                    downloadManager.isChapterDownloaded(
-                        chapter.name,
-                        chapter.scanlator,
-                        chapter.url,
-                        owner.title,
-                        owner.source,
-                    )
-            },
+            isDownloaded = { chapter -> itemsById[chapter.id]?.isDownloaded == true },
         )
-        val items = rows.map { it.chapter }.toChapterListItems { id -> mangas[id] ?: manga }
-        return items.zip(rows) { item, row -> item.copy(sourceLabel = row.label, translatable = !row.inTargetLanguage) }
+        val merged = rows.mapNotNull { row ->
+            itemsById[row.chapter.id]?.copy(
+                chapter = row.chapter,
+                sourceLabel = row.label,
+                translatable = !row.inTargetLanguage,
+            )
+        }
+        return if (primaryLanguage == target) {
+            UnifiedView(merged, alternativeTitle = other, alternativeDescription = otherDescription)
+        } else {
+            UnifiedView(
+                chapters = merged,
+                displayTitle = other,
+                alternativeTitle = other?.let { manga.title },
+                displayDescription = otherDescription,
+                alternativeDescription = otherDescription?.let { manga.description },
+                displayGenre = otherEntry?.genre?.takeIf { it.isNotEmpty() },
+            )
+        }
     }
 
     /** The entry a chapter belongs to: this one, or a member of its group. */
     private suspend fun mangaOf(mangaId: Long): Manga? =
         successState?.manga?.takeIf { it.id == mangaId } ?: groupMangas[mangaId]
-            ?: mangaRepository.getMangaById(mangaId)
+            ?: runCatching { getMangaAndChapters.awaitManga(mangaId) }.getOrNull()
 
     fun showMergeDialog() {
         val manga = successState?.manga ?: return
-        viewModelScope.launchIO {
+        viewModelScope.launch(Dispatchers.IO) {
             val rawLanguage = translationPreferences.sourceLanguage.get()
             // Entries already merged elsewhere, and other primaries, are not offered.
             val members = groupStore.groupOfPrimary(manga.id)?.memberIds.orEmpty().toSet()
@@ -799,7 +820,7 @@ class MangaViewModel(
                     val language = MergedChapters.entryLanguage(m.title, source.lang, hasReference, rawLanguage) ?: "?"
                     MergeCandidate(m.id, m.title, "${language.uppercase()} · ${source.name}")
                 }
-            updateSuccessState { it.copy(dialog = Dialog.Merge(candidates, members)) }
+            dialog.value = Dialog.Merge(candidates, members)
         }
     }
 
@@ -807,12 +828,12 @@ class MangaViewModel(
     fun setGroupMembers(memberIds: List<Long>) {
         val manga = successState?.manga ?: return
         groupStore.setMembers(manga.id, memberIds)
-        viewModelScope.launchIO {
-            val entries = (listOf(manga.id) + memberIds).mapNotNull { id -> mangaRepository.getMangaById(id) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val entries = (listOf(manga.id) + memberIds).mapNotNull { id -> mangaOf(id) }
             val langOf = entries.associate { it.id to sourceManager.getOrStub(it.source).lang }
             val target = translationPreferences.readingLanguage(manga.id)
             val source = translationPreferences.sourceLanguage.get()
-            val reference = entries.firstOrNull { langOf[it.id] == target } ?: return@launchIO
+            val reference = entries.firstOrNull { langOf[it.id] == target } ?: return@launch
             entries.filter { langOf[it.id] == source }.forEach { raw ->
                 if (seriesMemoryStore.load(raw.id).referenceMangaId == null) {
                     seriesMemoryStore.update(raw.id) { it.copy(referenceMangaId = reference.id) }
@@ -821,30 +842,17 @@ class MangaViewModel(
         }
     }
 
-    private fun List<Chapter>.toChapterListItems(manga: Manga): List<ChapterList.Item> =
-        toChapterListItems { manga }
-
-    /** Yomikae: [mangaOf] gives the entry a chapter belongs to (a unified entry mixes several). */
-    private fun List<Chapter>.toChapterListItems(mangaOf: (Long) -> Manga): List<ChapterList.Item> {
+    /** Chapters of one entry ([mangaOf] gives it), with download and translation status. */
+    private fun List<Chapter>.toChapterListItems(mangaOf: () -> Manga): List<ChapterList.Item> {
+        if (isEmpty()) return emptyList()
+        val manga = mangaOf()
+        val isLocal = manga.isLocal()
+        val queuedDownloads = if (isLocal) emptyMap() else downloadManager.getQueuedDownloadsByChapterId()
+        val downloadedChapterIds = if (isLocal) emptySet() else downloadManager.getDownloadedChapterIds(this, manga)
+        val translations = translationQueue.items.value.associateBy { it.chapterId }
         return map { chapter ->
-            val manga = mangaOf(chapter.mangaId)
-            val isLocal = manga.isLocal()
-            val activeDownload = if (isLocal) {
-                null
-            } else {
-                downloadManager.getQueuedDownloadOrNull(chapter.id)
-            }
-            val downloaded = if (isLocal) {
-                true
-            } else {
-                downloadManager.isChapterDownloaded(
-                    chapter.name,
-                    chapter.scanlator,
-                    chapter.url,
-                    manga.title,
-                    manga.source,
-                )
-            }
+            val activeDownload = queuedDownloads[chapter.id]
+            val downloaded = isLocal || chapter.id in downloadedChapterIds
             val downloadState = when {
                 activeDownload != null -> activeDownload.status
                 downloaded -> Download.State.DOWNLOADED
@@ -852,7 +860,7 @@ class MangaViewModel(
             }
 
             // Yomikae: translation status of the chapter (queue first, then what is on disk).
-            val queued = translationQueue.items.value.firstOrNull { it.chapterId == chapter.id }
+            val queued = translations[chapter.id]
             val translationState = when (queued?.status) {
                 TranslationQueue.Status.PENDING -> TranslationState.QUEUED
                 TranslationQueue.Status.RUNNING -> TranslationState.RUNNING
@@ -863,14 +871,12 @@ class MangaViewModel(
                     TranslationState.NONE
                 }
             }
-            val translationProgress = queued?.takeIf { it.pageCount > 0 }
-                ?.let { it.page.toFloat() / it.pageCount } ?: 0f
+            val translationProgress =
+                queued?.takeIf { it.pageCount > 0 }?.let { it.page.toFloat() / it.pageCount } ?: 0f
 
             ChapterList.Item(
                 chapter = chapter,
                 downloadState = downloadState,
-                downloadProgress = activeDownload?.progress ?: 0,
-                selected = chapter.id in selectedChapterIds,
                 translationState = translationState,
                 translationProgress = translationProgress,
             )
@@ -952,20 +958,22 @@ class MangaViewModel(
         chapters: List<Chapter>,
         startNow: Boolean,
     ) {
-        val successState = successState ?: return
+        if (successState == null) return
+        val startNowId = if (startNow) chapters.singleOrNull()?.id ?: return else null
 
-        viewModelScope.launchNonCancellable {
-            if (startNow) {
-                val chapterId = chapters.singleOrNull()?.id ?: return@launchNonCancellable
-                downloadManager.startDownloadNow(chapterId)
-            } else {
-                downloadChapters(chapters)
-            }
-
-            if (!isFavorited && !successState.hasPromptedToAddBefore) {
-                updateSuccessState { state ->
-                    state.copy(hasPromptedToAddBefore = true)
+        viewModelScope.launch {
+            // The queueing outlives the screen, the add to library prompt doesn't
+            appScope.launch {
+                if (startNowId != null) {
+                    downloadManager.startDownloadNow(startNowId)
+                } else {
+                    downloadChapters(chapters)
                 }
+            }.join()
+            if (startNowId == null) toggleAllSelection(false)
+
+            if (!isFavorited && !hasPromptedToAddBefore) {
+                hasPromptedToAddBefore = true
                 val result = snackbarHostState.showSnackbar(
                     message = context.stringResource(MR.strings.snack_add_to_library),
                     actionLabel = context.stringResource(MR.strings.action_add),
@@ -1019,8 +1027,10 @@ class MangaViewModel(
 
     private fun cancelDownload(chapterId: Long) {
         val activeDownload = downloadManager.getQueuedDownloadOrNull(chapterId) ?: return
-        downloadManager.cancelQueuedDownloads(listOf(activeDownload))
-        updateDownloadState(activeDownload.apply { status = Download.State.NOT_DOWNLOADED })
+        viewModelScope.launch {
+            downloadManager.cancelQueuedDownloads(listOf(activeDownload))
+            updateDownloadState(activeDownload.apply { status = Download.State.NOT_DOWNLOADED })
+        }
     }
 
     fun markPreviousChapterRead(pointer: Chapter) {
@@ -1039,14 +1049,17 @@ class MangaViewModel(
     fun markChaptersRead(chapters: List<Chapter>, read: Boolean) {
         toggleAllSelection(false)
         if (chapters.isEmpty()) return
-        viewModelScope.launchIO {
-            setReadStatus.await(
-                read = read,
-                chapters = chapters.toTypedArray(),
-            )
+        viewModelScope.launch {
+            // The read state is written even if the screen closes, the tracking prompt isn't
+            appScope.launch {
+                setReadStatus.await(
+                    read = read,
+                    chapters = chapters.toTypedArray(),
+                )
+            }.join()
 
             if (!read || successState?.hasLoggedInTrackers == false || autoTrackState == AutoTrackState.NEVER) {
-                return@launchIO
+                return@launch
             }
 
             refreshTrackers()
@@ -1055,13 +1068,11 @@ class MangaViewModel(
             val maxChapterNumber = chapters.maxOf { it.chapterNumber }
             val shouldPromptTrackingUpdate = tracks.any { track -> maxChapterNumber > track.lastChapterRead }
 
-            if (!shouldPromptTrackingUpdate) return@launchIO
+            if (!shouldPromptTrackingUpdate) return@launch
             if (autoTrackState == AutoTrackState.ALWAYS) {
                 trackChapter.await(context, mangaId, maxChapterNumber)
-                withUIContext {
-                    context.toast(context.stringResource(MR.strings.trackers_updated_summary, maxChapterNumber.toInt()))
-                }
-                return@launchIO
+                context.toast(context.stringResource(MR.strings.trackers_updated_summary, maxChapterNumber.toInt()))
+                return@launch
             }
 
             val result = snackbarHostState.showSnackbar(
@@ -1084,7 +1095,7 @@ class MangaViewModel(
                 logcat(LogPriority.ERROR, e) {
                     "Failed to refresh track data mangaId=$mangaId for service ${track!!.id}"
                 }
-                withUIContext {
+                withContext(Dispatchers.Main) {
                     context.toast(
                         context.stringResource(
                             MR.strings.track_error,
@@ -1106,7 +1117,6 @@ class MangaViewModel(
             val manga = mangaOf(id) ?: return@forEach
             downloadManager.downloadChapters(manga, list)
         }
-        toggleAllSelection(false)
     }
 
     /**
@@ -1114,10 +1124,10 @@ class MangaViewModel(
      * @param chapters the list of chapters to bookmark.
      */
     fun bookmarkChapters(chapters: List<Chapter>, bookmarked: Boolean) {
-        viewModelScope.launchIO {
+        viewModelScope.launch {
             chapters
                 .filterNot { it.bookmark == bookmarked }
-                .map { ChapterUpdate(id = it.id, bookmark = bookmarked) }
+                .map { ChapterUpdate(it.id) { bookmark = bookmarked } }
                 .let { updateChapter.awaitAll(it) }
         }
         toggleAllSelection(false)
@@ -1126,11 +1136,9 @@ class MangaViewModel(
     /** Yomikae: queue downloaded chapters for translation in the background. */
     fun translateChapters(chapters: List<Chapter>) {
         val state = successState ?: return
-        val downloaded = chapters.filter { chapter ->
-            state.chapters.any { it.id == chapter.id && it.isDownloaded }
-        }
+        val downloaded = chapters.filter { chapter -> state.chapters.any { it.id == chapter.id && it.isDownloaded } }
         if (downloaded.isEmpty()) return
-        viewModelScope.launchIO {
+        viewModelScope.launch(Dispatchers.IO) {
             downloaded.groupBy { it.mangaId }.forEach { (id, list) ->
                 val manga = mangaOf(id) ?: return@forEach
                 ChapterTranslationJob.start(
@@ -1157,19 +1165,10 @@ class MangaViewModel(
                 items.forEach { translationQueue.startNow(it.id) }
                 ChapterTranslationJob.ensureRunning(context)
             }
-            ChapterTranslationAction.REMOVE_FROM_QUEUE -> {
-                items.forEach { translationQueue.remove(it.id) }
-            }
+            ChapterTranslationAction.REMOVE_FROM_QUEUE -> items.forEach { translationQueue.remove(it.id) }
             ChapterTranslationAction.DELETE -> {
-                val ids = items.map { it.id }.toSet()
-                ids.forEach { translationStore.deleteChapter(it) }
-                updateSuccessState { state ->
-                    state.copy(
-                        chapters = state.chapters.map {
-                            if (it.id in ids) it.copy(translationState = TranslationState.NONE) else it
-                        },
-                    )
-                }
+                items.forEach { translationStore.deleteChapter(it.id) }
+                translationRefresh.update { it + 1 }
             }
         }
     }
@@ -1186,21 +1185,22 @@ class MangaViewModel(
      * @param chapters the list of chapters to delete.
      */
     fun deleteChapters(chapters: List<Chapter>) {
-        viewModelScope.launchNonCancellable {
+        // Outlives the screen, which the delete dialog usually closes along with
+        appScope.launch {
             try {
                 chapters.groupBy { it.mangaId }.forEach { (id, list) ->
                     val manga = mangaOf(id) ?: return@forEach
                     downloadManager.deleteChapters(list, manga, sourceManager.getOrStub(manga.source))
                 }
-            } catch (e: Throwable) {
+            } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e)
             }
         }
     }
 
     private fun downloadNewChapters(chapters: List<Chapter>) {
-        viewModelScope.launchNonCancellable {
-            val manga = successState?.manga ?: return@launchNonCancellable
+        appScope.launch {
+            val manga = successState?.manga ?: return@launch
             val chaptersToDownload = filterChaptersForDownload.await(manga, chapters)
 
             if (chaptersToDownload.isNotEmpty()) {
@@ -1221,7 +1221,7 @@ class MangaViewModel(
             TriState.ENABLED_IS -> Manga.CHAPTER_SHOW_UNREAD
             TriState.ENABLED_NOT -> Manga.CHAPTER_SHOW_READ
         }
-        viewModelScope.launchNonCancellable {
+        appScope.launch {
             setMangaChapterFlags.awaitSetUnreadFilter(manga, flag)
         }
     }
@@ -1239,7 +1239,7 @@ class MangaViewModel(
             TriState.ENABLED_NOT -> Manga.CHAPTER_SHOW_NOT_DOWNLOADED
         }
 
-        viewModelScope.launchNonCancellable {
+        appScope.launch {
             setMangaChapterFlags.awaitSetDownloadedFilter(manga, flag)
         }
     }
@@ -1257,7 +1257,7 @@ class MangaViewModel(
             TriState.ENABLED_NOT -> Manga.CHAPTER_SHOW_NOT_BOOKMARKED
         }
 
-        viewModelScope.launchNonCancellable {
+        appScope.launch {
             setMangaChapterFlags.awaitSetBookmarkFilter(manga, flag)
         }
     }
@@ -1269,7 +1269,7 @@ class MangaViewModel(
     fun setDisplayMode(mode: Long) {
         val manga = successState?.manga ?: return
 
-        viewModelScope.launchNonCancellable {
+        appScope.launch {
             setMangaChapterFlags.awaitSetDisplayMode(manga, mode)
         }
     }
@@ -1281,25 +1281,27 @@ class MangaViewModel(
     fun setSorting(sort: Long) {
         val manga = successState?.manga ?: return
 
-        viewModelScope.launchNonCancellable {
+        appScope.launch {
             setMangaChapterFlags.awaitSetSortingModeOrFlipOrder(manga, sort)
         }
     }
 
     fun setCurrentSettingsAsDefault(applyToExisting: Boolean) {
         val manga = successState?.manga ?: return
-        viewModelScope.launchNonCancellable {
-            libraryPreferences.setChapterSettingsDefault(manga)
-            if (applyToExisting) {
-                setMangaDefaultChapterFlags.awaitAll()
-            }
+        viewModelScope.launch {
+            appScope.launch {
+                libraryPreferences.setChapterSettingsDefault(manga)
+                if (applyToExisting) {
+                    setMangaDefaultChapterFlags.awaitAll()
+                }
+            }.join()
             snackbarHostState.showSnackbar(message = context.stringResource(MR.strings.chapter_settings_updated))
         }
     }
 
     fun resetToDefaultSettings() {
         val manga = successState?.manga ?: return
-        viewModelScope.launchNonCancellable {
+        viewModelScope.launch {
             setMangaDefaultChapterFlags.await(manga)
         }
     }
@@ -1309,119 +1311,69 @@ class MangaViewModel(
         selected: Boolean,
         fromLongPress: Boolean = false,
     ) {
-        updateSuccessState { successState ->
-            val newChapters = successState.processedChapters.toMutableList().apply {
-                val selectedIndex = successState.processedChapters.indexOfFirst { it.id == item.chapter.id }
-                if (selectedIndex < 0) return@apply
+        val chapters = successState?.processedChapters ?: return
+        val selectedIndex = chapters.indexOfFirst { it.id == item.chapter.id }
+        if (selectedIndex < 0) return
 
-                val selectedItem = get(selectedIndex)
-                if ((selectedItem.selected && selected) || (!selectedItem.selected && !selected)) return@apply
+        // Read from the ids, as the state catches up with a selection only after it's been made
+        val selectedIds = HashSet(selectedChapterIds.value)
+        if ((item.id in selectedIds) == selected) return
 
-                val firstSelection = none { it.selected }
-                set(selectedIndex, selectedItem.copy(selected = selected))
-                selectedChapterIds.addOrRemove(item.id, selected)
+        val firstSelection = chapters.none { it.id in selectedIds }
+        selectedIds.addOrRemove(item.id, selected)
 
-                if (selected && fromLongPress) {
-                    if (firstSelection) {
-                        selectedPositions[0] = selectedIndex
-                        selectedPositions[1] = selectedIndex
-                    } else {
-                        // Try to select the items in-between when possible
-                        val range: IntRange
-                        if (selectedIndex < selectedPositions[0]) {
-                            range = selectedIndex + 1..<selectedPositions[0]
-                            selectedPositions[0] = selectedIndex
-                        } else if (selectedIndex > selectedPositions[1]) {
-                            range = (selectedPositions[1] + 1)..<selectedIndex
-                            selectedPositions[1] = selectedIndex
-                        } else {
-                            // Just select itself
-                            range = IntRange.EMPTY
-                        }
+        if (selected && fromLongPress) {
+            if (firstSelection) {
+                selectedPositions[0] = selectedIndex
+                selectedPositions[1] = selectedIndex
+            } else {
+                // Try to select the items in-between when possible
+                val range: IntRange
+                if (selectedIndex < selectedPositions[0]) {
+                    range = selectedIndex + 1..<selectedPositions[0]
+                    selectedPositions[0] = selectedIndex
+                } else if (selectedIndex > selectedPositions[1]) {
+                    range = (selectedPositions[1] + 1)..<selectedIndex
+                    selectedPositions[1] = selectedIndex
+                } else {
+                    // Just select itself
+                    range = IntRange.EMPTY
+                }
 
-                        range.forEach {
-                            val inbetweenItem = get(it)
-                            if (!inbetweenItem.selected) {
-                                selectedChapterIds.add(inbetweenItem.id)
-                                set(it, inbetweenItem.copy(selected = true))
-                            }
-                        }
-                    }
-                } else if (!fromLongPress) {
-                    if (!selected) {
-                        if (selectedIndex == selectedPositions[0]) {
-                            selectedPositions[0] = indexOfFirst { it.selected }
-                        } else if (selectedIndex == selectedPositions[1]) {
-                            selectedPositions[1] = indexOfLast { it.selected }
-                        }
-                    } else {
-                        if (selectedIndex < selectedPositions[0]) {
-                            selectedPositions[0] = selectedIndex
-                        } else if (selectedIndex > selectedPositions[1]) {
-                            selectedPositions[1] = selectedIndex
-                        }
-                    }
+                range.forEach { selectedIds.add(chapters[it].id) }
+            }
+        } else if (!fromLongPress) {
+            if (!selected) {
+                if (selectedIndex == selectedPositions[0]) {
+                    selectedPositions[0] = chapters.indexOfFirst { it.id in selectedIds }
+                } else if (selectedIndex == selectedPositions[1]) {
+                    selectedPositions[1] = chapters.indexOfLast { it.id in selectedIds }
+                }
+            } else {
+                if (selectedIndex < selectedPositions[0]) {
+                    selectedPositions[0] = selectedIndex
+                } else if (selectedIndex > selectedPositions[1]) {
+                    selectedPositions[1] = selectedIndex
                 }
             }
-            successState.copy(chapters = newChapters)
         }
+        selectedChapterIds.value = selectedIds
     }
 
     fun toggleAllSelection(selected: Boolean) {
-        updateSuccessState { successState ->
-            val newChapters = successState.chapters.map {
-                selectedChapterIds.addOrRemove(it.id, selected)
-                it.copy(selected = selected)
-            }
-            selectedPositions[0] = -1
-            selectedPositions[1] = -1
-            successState.copy(chapters = newChapters)
-        }
+        selectedChapterIds.value = if (selected) allChapters.orEmpty().mapTo(HashSet()) { it.id } else emptySet()
+        selectedPositions[0] = -1
+        selectedPositions[1] = -1
     }
 
     fun invertSelection() {
-        updateSuccessState { successState ->
-            val newChapters = successState.chapters.map {
-                selectedChapterIds.addOrRemove(it.id, !it.selected)
-                it.copy(selected = !it.selected)
-            }
-            selectedPositions[0] = -1
-            selectedPositions[1] = -1
-            successState.copy(chapters = newChapters)
-        }
+        val selectedIds = selectedChapterIds.value
+        selectedChapterIds.value = allChapters.orEmpty().filterNot { it.id in selectedIds }.mapTo(HashSet()) { it.id }
+        selectedPositions[0] = -1
+        selectedPositions[1] = -1
     }
 
     // Chapters list - end
-
-    // Track sheet - start
-
-    private fun observeTrackers() {
-        val manga = successState?.manga ?: return
-
-        viewModelScope.launchIO {
-            combine(
-                getTracks.subscribe(manga.id).catch { logcat(LogPriority.ERROR, it) },
-                trackerManager.loggedInTrackersFlow(),
-            ) { mangaTracks, loggedInTrackers ->
-                // Show only if the service supports this manga's source
-                val supportedTrackers = loggedInTrackers.filter { (it as? EnhancedTracker)?.accept(source!!) ?: true }
-                val supportedTrackerIds = supportedTrackers.map { it.id }.toHashSet()
-                val supportedTrackerTracks = mangaTracks.filter { it.trackerId in supportedTrackerIds }
-                supportedTrackerTracks.size to supportedTrackers.isNotEmpty()
-            }
-                .distinctUntilChanged()
-                .collectLatest { (trackingCount, hasLoggedInTrackers) ->
-                    updateSuccessState {
-                        it.copy(
-                            trackingCount = trackingCount,
-                            hasLoggedInTrackers = hasLoggedInTrackers,
-                        )
-                    }
-                }
-        }
-    }
-
-    // Track sheet - end
 
     sealed interface Dialog {
         data class ChangeCategory(
@@ -1435,41 +1387,51 @@ class MangaViewModel(
         data class AutoTranslate(val manga: Manga) : Dialog
         data class ReadingLanguage(val manga: Manga, val current: String, val options: List<String>) : Dialog
         data class Merge(val candidates: List<MergeCandidate>, val members: Set<Long>) : Dialog
+        data object RemoveFromLibrary : Dialog
         data object SettingsSheet : Dialog
         data object TrackSheet : Dialog
         data object FullCover : Dialog
     }
 
     fun dismissDialog() {
-        updateSuccessState { it.copy(dialog = null) }
+        dialog.value = null
     }
 
     fun showDeleteChapterDialog(chapters: List<Chapter>) {
-        updateSuccessState { it.copy(dialog = Dialog.DeleteChapters(chapters)) }
+        dialog.value = Dialog.DeleteChapters(chapters)
     }
 
     fun showSettingsDialog() {
-        updateSuccessState { it.copy(dialog = Dialog.SettingsSheet) }
+        dialog.value = Dialog.SettingsSheet
     }
 
     fun showTrackDialog() {
-        updateSuccessState { it.copy(dialog = Dialog.TrackSheet) }
+        dialog.value = Dialog.TrackSheet
     }
 
     fun showCoverDialog() {
-        updateSuccessState { it.copy(dialog = Dialog.FullCover) }
+        dialog.value = Dialog.FullCover
     }
 
     fun showMigrateDialog(duplicate: Manga) {
         val manga = successState?.manga ?: return
-        updateSuccessState { it.copy(dialog = Dialog.Migrate(target = manga, current = duplicate)) }
+        dialog.value = Dialog.Migrate(target = manga, current = duplicate)
     }
 
     fun setExcludedScanlators(excludedScanlators: Set<String>) {
-        viewModelScope.launchIO {
+        viewModelScope.launch {
             setExcludedScanlators.await(mangaId, excludedScanlators)
         }
     }
+
+    private data class MangaAndChapters(
+        val manga: Manga,
+        val source: Source,
+        val chapters: List<ChapterList.Item>,
+        val unified: UnifiedView,
+        val readingLanguage: String,
+        val readingLanguageCustom: Boolean,
+    )
 
     sealed interface State {
         @Immutable
@@ -1487,19 +1449,15 @@ class MangaViewModel(
             val hasLoggedInTrackers: Boolean = false,
             val isRefreshingData: Boolean = false,
             val dialog: Dialog? = null,
-            val hasPromptedToAddBefore: Boolean = false,
             val hideMissingChapters: Boolean = false,
             /** Yomikae: unified entry, title in the reading language (null = the entry's own). */
             val displayTitle: String? = null,
-
             /** Yomikae: unified entry, the other edition's title, shown under the main one. */
             val alternativeTitle: String? = null,
-
             /** Yomikae: unified entry, synopsis and tags in the reading language, and the other synopsis. */
             val displayDescription: String? = null,
             val alternativeDescription: String? = null,
             val displayGenre: List<String>? = null,
-
             /** Yomikae: language shown on the action row button; custom = differs from the global one. */
             val readingLanguage: String? = null,
             val readingLanguageCustom: Boolean = false,
@@ -1513,6 +1471,23 @@ class MangaViewModel(
 
             val isAnySelected by lazy {
                 chapters.fastAny { it.selected }
+            }
+
+            val selectedChapters by lazy {
+                processedChapters.fastFilter { it.selected }
+            }
+
+            val hasUnreadChapters by lazy {
+                processedChapters.fastAny { !it.chapter.read }
+            }
+
+            val hasReadChapters by lazy {
+                chapters.fastAny { it.chapter.read }
+            }
+
+            val missingChapterCount by lazy {
+                if (hideMissingChapters) return@lazy 0
+                processedChapters.fastMap { it.chapter.chapterNumber }.missingChaptersCount()
             }
 
             val chapterListItems by lazy {
@@ -1561,11 +1536,12 @@ class MangaViewModel(
                 val unreadFilter = manga.unreadFilter
                 val downloadedFilter = manga.downloadedFilter
                 val bookmarkedFilter = manga.bookmarkedFilter
+                val chapterSort = getChapterSort(manga)
                 return asSequence()
                     .filter { (chapter) -> applyFilter(unreadFilter) { !chapter.read } }
                     .filter { (chapter) -> applyFilter(bookmarkedFilter) { chapter.bookmark } }
                     .filter { applyFilter(downloadedFilter) { it.isDownloaded || isLocalManga } }
-                    .sortedWith { (chapter1), (chapter2) -> getChapterSort(manga).invoke(chapter1, chapter2) }
+                    .sortedWith { (chapter1), (chapter2) -> chapterSort(chapter1, chapter2) }
             }
         }
     }
@@ -1583,7 +1559,6 @@ sealed class ChapterList {
     data class Item(
         val chapter: Chapter,
         val downloadState: Download.State,
-        val downloadProgress: Int,
         val selected: Boolean = false,
         val translationState: TranslationState = TranslationState.NONE,
         val translationProgress: Float = 0f,
