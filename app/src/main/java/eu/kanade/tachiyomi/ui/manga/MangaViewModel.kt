@@ -81,6 +81,7 @@ import mihon.domain.source.interactor.UpdateMangaFromRemote
 import mihon.feature.merge.MangaGroupStore
 import mihon.feature.merge.MergeCandidate
 import mihon.feature.merge.MergedChapters
+import mihon.feature.merge.SourceHealthStore
 import mihon.feature.translation.ChapterTranslationJob
 import mihon.feature.translation.TranslationPreferences
 import mihon.feature.translation.TranslationQueue
@@ -158,6 +159,7 @@ class MangaViewModel(
     private val groupStore: MangaGroupStore,
     private val getFavorites: GetFavorites,
     private val seriesMemoryStore: SeriesMemoryStore,
+    private val sourceHealthStore: SourceHealthStore,
 ) : ViewModel() {
 
     private val subscriberGate = SubscriberGate()
@@ -257,12 +259,12 @@ class MangaViewModel(
             .distinctUntilChanged(),
         downloadCache.changes.pausedWhileUnsubscribed(),
         downloadManager.queueState.pausedWhileUnsubscribed(),
-        combine(translationQueue.items, translationRefresh, translationPreferences.readingLanguageOverrides.changes()) {
-                _,
-                _,
-                _,
-            ->
-        },
+        combine(
+            translationQueue.items,
+            translationRefresh,
+            translationPreferences.readingLanguageOverrides.changes(),
+            sourceHealthStore.failures,
+        ) { _, _, _, _ -> },
         memberChapters,
     ) { (manga, chapters), _, _, _, members ->
         val unified = unifiedView(manga, chapters, members)
@@ -339,6 +341,7 @@ class MangaViewModel(
             displayGenre = mangaAndChapters.unified.displayGenre,
             readingLanguage = mangaAndChapters.readingLanguage,
             readingLanguageCustom = mangaAndChapters.readingLanguageCustom,
+            failingSources = mangaAndChapters.unified.failingSources,
         )
     }
         // Composition would otherwise build these on first read, on the main thread, for every new state
@@ -421,21 +424,9 @@ class MangaViewModel(
             if (manualFetch) {
                 downloadNewChapters(update.newChapters)
             }
-
-            // Yomikae: the member entries of a unified entry are refreshed too.
-            groupMangas.values.filter { it.id != manga.id }.forEach { member ->
-                runCatching {
-                    updateMangaFromRemote(
-                        source = sourceManager.getOrStub(member.source),
-                        manga = member,
-                        fetchDetails = false,
-                        fetchChapters = fetchChapters,
-                        manualFetch = manualFetch,
-                    ).getOrThrow()
-                }.onFailure { logcat(LogPriority.WARN, it) { "Refresh of ${member.title} failed" } }
-            }
+            sourceHealthStore.recordSuccess(manga.id)
         } catch (_: CancellationException) {
-            // ignore
+            return
         } catch (e: Exception) {
             val message = if (e is NoChaptersException) {
                 context.stringResource(MR.strings.no_chapters_error)
@@ -443,9 +434,30 @@ class MangaViewModel(
                 logcat(LogPriority.ERROR, e)
                 with(context) { e.formattedMessage }
             }
+            sourceHealthStore.recordFailure(manga.id, message)
 
             viewModelScope.launch {
                 snackbarHostState.showSnackbar(message = message)
+            }
+        }
+
+        // Yomikae: the member entries of a unified entry are refreshed too, even when the
+        // primary's source failed: that is when the other sources matter.
+        groupMangas.values.filter { it.id != manga.id }.forEach { member ->
+            try {
+                updateMangaFromRemote(
+                    source = sourceManager.getOrStub(member.source),
+                    manga = member,
+                    fetchDetails = false,
+                    fetchChapters = fetchChapters,
+                    manualFetch = manualFetch,
+                ).getOrThrow()
+                sourceHealthStore.recordSuccess(member.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logcat(LogPriority.WARN, e) { "Refresh of ${member.title} failed" }
+                sourceHealthStore.recordFailure(member.id, with(context) { e.formattedMessage })
             }
         }
     }
@@ -712,6 +724,8 @@ class MangaViewModel(
         val displayDescription: String? = null,
         val alternativeDescription: String? = null,
         val displayGenre: List<String>? = null,
+        /** Sources of the group whose last refresh failed ("Naver Webtoon"), empty when all answer. */
+        val failingSources: List<String> = emptyList(),
     )
 
     /** Entries of the group, by id, refreshed with every chapter update. */
@@ -782,8 +796,19 @@ class MangaViewModel(
                 translatable = !row.inTargetLanguage,
             )
         }
+        val failures = sourceHealthStore.failures.value
+        val failingSources = mangas.values
+            .sortedBy { order[it.id] ?: Int.MAX_VALUE }
+            .filter { it.id in failures }
+            .map { infos[it.id]?.sourceName ?: sourceManager.getOrStub(it.source).name }
+            .distinct()
         return if (primaryLanguage == target) {
-            UnifiedView(merged, alternativeTitle = other, alternativeDescription = otherDescription)
+            UnifiedView(
+                chapters = merged,
+                alternativeTitle = other,
+                alternativeDescription = otherDescription,
+                failingSources = failingSources,
+            )
         } else {
             UnifiedView(
                 chapters = merged,
@@ -792,6 +817,7 @@ class MangaViewModel(
                 displayDescription = otherDescription,
                 alternativeDescription = otherDescription?.let { manga.description },
                 displayGenre = otherEntry?.genre?.takeIf { it.isNotEmpty() },
+                failingSources = failingSources,
             )
         }
     }
@@ -1461,6 +1487,8 @@ class MangaViewModel(
             /** Yomikae: language shown on the action row button; custom = differs from the global one. */
             val readingLanguage: String? = null,
             val readingLanguageCustom: Boolean = false,
+            /** Yomikae: sources of a unified entry whose last refresh failed (one warning line). */
+            val failingSources: List<String> = emptyList(),
         ) : State {
             val title: String get() = displayTitle ?: manga.title
             val description: String? get() = displayDescription ?: manga.description

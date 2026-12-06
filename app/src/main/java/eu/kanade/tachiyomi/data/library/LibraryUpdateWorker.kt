@@ -48,6 +48,7 @@ import mihon.app.di.appGraph
 import mihon.core.metro.metroGraph
 import mihon.domain.chapter.interactor.FilterChaptersForDownload
 import mihon.domain.source.interactor.UpdateMangaFromRemote
+import mihon.feature.merge.SourceHealthStore
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.preference.getAndSet
 import tachiyomi.core.common.util.system.logcat
@@ -103,6 +104,8 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
     @Inject private lateinit var updateMangaFromRemote: UpdateMangaFromRemote
 
     @Inject private lateinit var notifier: LibraryUpdateNotifier
+
+    @Inject private lateinit var sourceHealthStore: SourceHealthStore
 
     private var mangaToUpdate: List<LibraryManga> = mutableListOf()
 
@@ -281,6 +284,7 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
                                     try {
                                         val newChapters = updateManga(manga, fetchWindow)
                                             .sortedByDescending { it.sourceOrder }
+                                        sourceHealthStore.recordSuccess(manga.id)
 
                                         if (newChapters.isNotEmpty()) {
                                             val chaptersToDownload = filterChaptersForDownload.await(manga, newChapters)
@@ -310,6 +314,9 @@ class LibraryUpdateWorker(private val context: Context, workerParams: WorkerPara
                                             else -> e.message
                                         }
                                         failedUpdates.add(manga to errorMessage)
+                                        if (e !is CancellationException) {
+                                            sourceHealthStore.recordFailure(manga.id, errorMessage)
+                                        }
                                     }
                                 }
                             }

@@ -24,6 +24,7 @@ fun ChapterHeader(
     missingChapterCount: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    failingSources: List<String> = emptyList(),
 ) {
     Column(
         modifier = modifier
@@ -46,7 +47,21 @@ fun ChapterHeader(
         )
 
         MissingChaptersWarning(missingChapterCount)
+        FailingSourcesWarning(failingSources)
     }
+}
+
+/** Yomikae: one discreet line in a unified entry whose source stopped answering; nothing otherwise. */
+@Composable
+private fun FailingSourcesWarning(sources: List<String>) {
+    if (sources.isEmpty()) return
+    Text(
+        text = stringResource(MR.strings.source_health_failed, sources.joinToString(", ")),
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error.copy(alpha = SECONDARY_ALPHA),
+    )
 }
 
 @Composable
