@@ -462,6 +462,8 @@ private fun MangaScreenSmallImpl(
                             enabled = !isAnySelected,
                             chapterCount = chapters.size,
                             missingChapterCount = state.missingChapterCount,
+                            failingSources = state.failingSources,
+                            allSourcesFailing = state.allSourcesFailing,
                             onClick = onFilterClicked,
                         )
                     }
@@ -707,6 +709,8 @@ fun MangaScreenLargeImpl(
                                     enabled = !isAnySelected,
                                     chapterCount = chapters.size,
                                     missingChapterCount = state.missingChapterCount,
+                                    failingSources = state.failingSources,
+                                    allSourcesFailing = state.allSourcesFailing,
                                     onClick = onFilterButtonClicked,
                                 )
                             }
