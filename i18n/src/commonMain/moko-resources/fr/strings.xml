@@ -917,6 +917,7 @@
     <string name="merge_dialog_title">Fiche unifiée</string>
     <string name="merge_dialog_hint">Coche les fiches de la bibliothèque qui sont la même œuvre (autres sources, autres langues). Elles quittent la grille de la bibliothèque et leurs chapitres apparaissent ici, dans la langue de lecture quand elle existe.</string>
     <string name="merge_translated_label">traduit</string>
+    <string name="source_health_all_failed">⚠ Aucune source n'a répondu à la dernière actualisation (hors ligne ?)</string>
     <string name="source_health_failed">⚠ %1$s : dernière actualisation échouée, les chapitres viennent des autres sources</string>
     <string name="pref_translation_follow_reading_language">Traduire dans la langue de lecture de chaque série</string>
     <string name="pref_translation_follow_reading_language_summary">Activé : le bouton de langue d\'une fiche choisit aussi la langue dans laquelle ses chapitres sont traduits. Désactivé : toutes les séries sont traduites dans la langue cible ci-dessus.</string>

@@ -342,6 +342,7 @@ class MangaViewModel(
             readingLanguage = mangaAndChapters.readingLanguage,
             readingLanguageCustom = mangaAndChapters.readingLanguageCustom,
             failingSources = mangaAndChapters.unified.failingSources,
+            allSourcesFailing = mangaAndChapters.unified.allSourcesFailing,
         )
     }
         // Composition would otherwise build these on first read, on the main thread, for every new state
@@ -726,6 +727,8 @@ class MangaViewModel(
         val displayGenre: List<String>? = null,
         /** Sources of the group whose last refresh failed ("Naver Webtoon"), empty when all answer. */
         val failingSources: List<String> = emptyList(),
+        /** Every source of the group failed (offline, most likely): no "other sources" to fall back on. */
+        val allSourcesFailing: Boolean = false,
     )
 
     /** Entries of the group, by id, refreshed with every chapter update. */
@@ -802,12 +805,14 @@ class MangaViewModel(
             .filter { it.id in failures }
             .map { infos[it.id]?.sourceName ?: sourceManager.getOrStub(it.source).name }
             .distinct()
+        val allSourcesFailing = mangas.keys.all { it in failures }
         return if (primaryLanguage == target) {
             UnifiedView(
                 chapters = merged,
                 alternativeTitle = other,
                 alternativeDescription = otherDescription,
                 failingSources = failingSources,
+                allSourcesFailing = allSourcesFailing,
             )
         } else {
             UnifiedView(
@@ -818,6 +823,7 @@ class MangaViewModel(
                 alternativeDescription = otherDescription?.let { manga.description },
                 displayGenre = otherEntry?.genre?.takeIf { it.isNotEmpty() },
                 failingSources = failingSources,
+                allSourcesFailing = allSourcesFailing,
             )
         }
     }
@@ -1489,6 +1495,7 @@ class MangaViewModel(
             val readingLanguageCustom: Boolean = false,
             /** Yomikae: sources of a unified entry whose last refresh failed (one warning line). */
             val failingSources: List<String> = emptyList(),
+            val allSourcesFailing: Boolean = false,
         ) : State {
             val title: String get() = displayTitle ?: manga.title
             val description: String? get() = displayDescription ?: manga.description
